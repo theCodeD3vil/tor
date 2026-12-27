@@ -25,6 +25,8 @@
       "quit",
       "getSettings",
       "updateSettings",
+      "getOpenAtLogin",
+      "setOpenAtLogin",
       "getUpdateStatus",
       "checkForUpdates",
       "installUpdate",

@@ -37,6 +37,7 @@ Tor keeps itself up to date: when it starts, and then daily, weekly or monthly a
 - **Today at a glance.** See how much you have downloaded and uploaded since midnight.
 - **Connections.** See which apps use the most data today, over the last 7 days or over the last 30, with each app's icon and a live activity indicator. Choose whether the list shows 5, 10 or 20 apps in **Settings › General**. Hover an app and click the eye to hide it from the list and the totals; hidden apps are listed in **Settings › Ignored apps**, where you can bring them back.
 - **Stats.** A chart of the last 7, 30 or 90 days, with your most data-hungry app, totals, your busiest day and your daily average.
+- **There when you log in.** Turn on **Settings › General › Open at login** and Tor starts with your Mac.
 - **Your units, your colors.** Show speeds in MB/s or Mbps, pick a light, dark or system theme, and choose the download and upload colors from a set of presets.
 - **Private by design.** Tor reads your Mac's network counters. It doesn't capture or inspect your traffic, and it has no account or analytics. Your usage history is kept on your Mac for 90 days.
 

@@ -75,6 +75,10 @@ export interface UsageRow extends Traffic {
   bundle: string;
 }
 
+/** whether macOS opens Tor at login. "requires-approval": it was turned off in System
+ *  Settings, and only there can it be allowed again. "unsupported": a development build */
+export type LoginStatus = "enabled" | "disabled" | "requires-approval" | "unsupported";
+
 /** where the app stands on updates; `lastChecked` is a ms timestamp */
 export interface UpdateStatus {
   state: "idle" | "up-to-date" | "available" | "unsupported" | "error";

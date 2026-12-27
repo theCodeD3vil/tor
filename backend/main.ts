@@ -18,6 +18,7 @@ import { openUsageDb, type UsageDb } from "./db";
 import { colorHex, isIgnoredApp, type MenubarValue, type SpeedUnit } from "../shared/settings";
 import { iconKey, type IconOptions, type Value } from "../shared/trayIcon";
 import { appendLog } from "./log";
+import { getOpenAtLogin, setOpenAtLogin } from "./login";
 import { isOnline, watchNetwork, type NetworkWatcher } from "./network";
 import { createPopover, POPOVER, type Opening, type Popover, type TrayClick } from "./popover";
 import { getSettings, loadSettings, updateSettings } from "./settings";
@@ -195,6 +196,9 @@ export const api: Record<string, TinyApiHandler> = {
     }
     return next;
   },
+  getOpenAtLogin: (_params, app) => getOpenAtLogin(app),
+  setOpenAtLogin: (params: unknown, app) =>
+    setOpenAtLogin(param(params, "enabled") === true, app, logProblem),
   getUpdateStatus: () => getUpdateStatus(),
   checkForUpdates: (_params, app) => checkForUpdates(app, true, pushUpdateStatus(app)),
   installUpdate: async (_params, app) => {
@@ -249,6 +253,9 @@ export const api: Record<string, TinyApiHandler> = {
     popover?.pageLoaded();
   },
 };
+
+// trouble the user may report; in a file once init knows where the logs go
+let logProblem = (message: string): void => console.error(`tor: ${message}`);
 
 let popover: Popover | undefined;
 let appTracker: AppTracker | undefined;
@@ -393,8 +400,7 @@ function decodePng(png: unknown): Uint8Array | null {
 }
 export async function init(app: TinyApp): Promise<void> {
   const { temp: tempDir, logs, data } = await app.paths();
-  // counts that may be incomplete, and trouble with the popover
-  const logProblem = (message: string): void => {
+  logProblem = (message) => {
     console.error(`tor: ${message}`);
     void appendLog(`${logs}/tor.log`, message);
   };
