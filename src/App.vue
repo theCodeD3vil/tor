@@ -11,7 +11,7 @@ import {
   IconSettings,
 } from "@tabler/icons-vue";
 import { useQueryClient } from "@tanstack/vue-query";
-import { computed, nextTick, onMounted, onUnmounted, ref } from "vue";
+import { computed, onMounted, onUnmounted, ref } from "vue";
 import type { Period, StatsRange } from "../shared/types";
 import { Button } from "@/components/ui/button";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
@@ -25,6 +25,7 @@ import AppIcon from "@/components/AppIcon.vue";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useUpdates } from "@/composables/useUpdates";
 import { useAppearance } from "@/composables/useAppearance";
+import { usePopover } from "@/composables/usePopover";
 import { useStats } from "@/composables/useStats";
 import { useTopApps } from "@/composables/useTopApps";
 import { useSettingsStore } from "@/stores/settings";
@@ -36,29 +37,11 @@ useAppearance();
 const rate = (bytesPerSec: number): string => formatRate(bytesPerSec, settingsStore.settings.unit);
 
 let stopListening: (() => void) | undefined;
-let stopOpened: (() => void) | undefined;
-// reopening the popover always starts on the home page, without the slide
-const instant = ref(false);
 onMounted(() => {
   stopListening = traffic.listen();
   settingsStore.listen();
-  stopOpened = window.tiny?.api.on("reset", async (request?: { generation: number }) => {
-    instant.value = true;
-    page.value = "home";
-    await nextTick();
-    // every page's scroll goes back to the top while the popover is hidden, so the
-    // next open never shows it scrolling
-    for (const el of document.querySelectorAll<HTMLElement>(".page")) el.scrollTop = 0;
-    instant.value = false;
-    void window.tiny?.api.call("setPage", { page: "home" });
-    // tell the backend the page is up to date, so it can show the window
-    if (request) void window.tiny?.api.call("popoverReady", request);
-  });
 });
-onUnmounted(() => {
-  stopListening?.();
-  stopOpened?.();
-});
+onUnmounted(() => stopListening?.());
 
 // two pages share the panel: the dashboard and settings, switched with a slide
 type Page = "home" | "settings" | "about" | "update";
@@ -68,7 +51,6 @@ const DEPTH: Record<Page, number> = { home: 0, settings: 1, about: 2, update: 3 
 // the update page opens from any page and goes back to it
 const cameFrom = ref<Page>("home");
 const direction = ref<"page-forward" | "page-back">("page-forward");
-const pageTransition = computed(() => (instant.value ? "page-instant" : direction.value));
 const go = (next: Page): void => {
   if (next === page.value) return; // opening Update again must not point Back at itself
   if (next === "update") cameFrom.value = page.value;
@@ -91,19 +73,32 @@ const pageTitle = computed(() => (page.value === "home" ? "" : PAGE_TITLES[page.
 const updates = useUpdates();
 
 const BARS = 60;
+// TransitionGroup slides moved elements whatever its css prop says; a class without a
+// transition stops it
+const moveClass = computed(() => (animated.value ? undefined : "no-move"));
 // each half scales to its own peak, so a chip's value is the tallest bar above/below it
 const peakUp = computed(() => Math.max(0, ...traffic.series.map((s) => s.up)));
 const peakDown = computed(() => Math.max(0, ...traffic.series.map((s) => s.down)));
 const pct = (rate: number, peak: number): number =>
   rate > 0 && peak > 0 ? Math.max(4, (rate / peak) * 100) : 0;
 
-const { apps, isLoading } = useTopApps();
+const { apps, apply: applyApps, isLoading } = useTopApps();
 const statsDays = ref<StatsRange>(30);
 const setStatsDays = (value: string | number): void => {
   statsDays.value = Number(value) as StatsRange;
+  void window.tiny?.api.call("setStatsDays", { days: statsDays.value });
 };
 const setPeriod = (value: string | number): void => traffic.setPeriod(value as Period);
-const { stats, isLoading: statsLoading } = useStats(statsDays);
+const { stats, apply: applyStats, isLoading: statsLoading } = useStats(statsDays);
+// the popover always opens on the home page
+const { animated, viewKey } = usePopover(
+  () => go("home"),
+  (content) => {
+    traffic.apply(content.traffic);
+    applyApps(content.apps);
+    if (content.stats) applyStats(content.stats.days, content.stats.stats);
+  },
+);
 const statsRangeLabel = computed(() =>
   statsDays.value === 7 ? "7 days ago" : `${statsDays.value} days ago`,
 );
@@ -117,35 +112,22 @@ const hideApp = async (name: string, bundle = ""): Promise<void> => {
 };
 const quit = () => window.tiny?.api.call("quit");
 
-// click outside → close; only after the panel really had focus (it can blur while opening)
-let hadFocus = false;
+// opening the popover must not park the focus ring on the tab bar
 const onFocus = (): void => {
-  hadFocus = true;
-  // opening the popover must not park the focus ring on the tab bar
   if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
 };
-const onBlur = (): void => {
-  if (!hadFocus) return;
-  hadFocus = false;
-  void window.tiny?.api.call("hidePopover");
-};
-onMounted(() => {
-  window.addEventListener("focus", onFocus);
-  window.addEventListener("blur", onBlur);
-});
-onUnmounted(() => {
-  window.removeEventListener("focus", onFocus);
-  window.removeEventListener("blur", onBlur);
-});
+onMounted(() => window.addEventListener("focus", onFocus));
+onUnmounted(() => window.removeEventListener("focus", onFocus));
 </script>
 
 <template>
   <main
+    :key="viewKey"
     class="flex h-screen flex-col bg-transparent! text-foreground select-none dark:bg-black/55!"
   >
     <!-- sticky header: no border, no background -->
     <header class="relative h-14 shrink-0">
-      <Transition name="chrome" mode="out-in">
+      <Transition name="chrome" mode="out-in" :css="animated">
         <div
           v-if="page === 'home'"
           key="home"
@@ -168,7 +150,7 @@ onUnmounted(() => {
     </header>
 
     <div class="relative min-h-0 flex-1 overflow-hidden">
-      <Transition :name="pageTransition" :css="!instant">
+      <Transition :name="direction" :css="animated">
         <div
           v-if="page === 'home'"
           key="home"
@@ -195,7 +177,13 @@ onUnmounted(() => {
                 </div>
               </div>
 
-              <TransitionGroup tag="div" name="bar" class="relative flex h-24 overflow-hidden">
+              <TransitionGroup
+                tag="div"
+                name="bar"
+                :css="animated"
+                :move-class="moveClass"
+                class="relative flex h-24 overflow-hidden"
+              >
                 <div
                   v-for="sample in traffic.series"
                   :key="sample.id"
@@ -286,7 +274,14 @@ onUnmounted(() => {
               <p v-else-if="!apps.length" class="py-2 text-xs text-muted-foreground">
                 {{ traffic.period === "today" ? "Collecting usage…" : "No usage recorded yet" }}
               </p>
-              <TransitionGroup v-else tag="ul" name="app" class="relative flex flex-col gap-4">
+              <TransitionGroup
+                v-else
+                tag="ul"
+                name="app"
+                :css="animated"
+                :move-class="moveClass"
+                class="relative flex flex-col gap-4"
+              >
                 <li
                   v-for="app in apps"
                   :key="app.bundle || app.name"
@@ -479,7 +474,7 @@ onUnmounted(() => {
 
     <!-- sticky footer: no border, no background -->
     <footer class="relative h-14 shrink-0">
-      <Transition name="chrome" mode="out-in">
+      <Transition name="chrome" mode="out-in" :css="animated">
         <div
           v-if="page === 'home'"
           key="home"
@@ -518,7 +513,7 @@ onUnmounted(() => {
         <div v-else key="about" class="absolute inset-0" />
       </Transition>
       <!-- stays put while the pages slide; the update page has its own install button -->
-      <Transition name="chrome">
+      <Transition name="chrome" :css="animated">
         <button
           v-if="updates.available && page !== 'update'"
           type="button"
@@ -540,6 +535,14 @@ body {
   /* WKWebView bounces the root even when it can't scroll, dragging the whole panel off
      the window and baring the vibrancy underneath */
   overscroll-behavior: none;
+}
+
+/* while the popover is hidden, and until it has opened (usePopover.ts) */
+.no-transitions,
+.no-transitions *,
+.no-transitions *::before,
+.no-transitions *::after {
+  transition: none !important;
 }
 
 .connection-indicator {

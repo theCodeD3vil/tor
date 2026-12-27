@@ -3,6 +3,7 @@
 import type {
   AppsPayload,
   Period,
+  PopoverContent,
   SeriesPoint,
   Snapshot,
   Stats,
@@ -16,7 +17,10 @@ import { counterDelta, readCounters } from "./counters";
 import { openUsageDb, type UsageDb } from "./db";
 import { colorHex, isIgnoredApp, type MenubarValue, type SpeedUnit } from "../shared/settings";
 import { iconKey, type IconOptions, type Value } from "../shared/trayIcon";
+import { appendLog } from "./log";
+import { getOpenAtLogin, setOpenAtLogin } from "./login";
 import { isOnline, watchNetwork, type NetworkWatcher } from "./network";
+import { createPopover, POPOVER, type Opening, type Popover, type TrayClick } from "./popover";
 import { getSettings, loadSettings, updateSettings } from "./settings";
 import {
   checkForUpdates,
@@ -139,7 +143,10 @@ function buckets(): Traffic[] {
 
 const PERIODS: Period[] = ["today", "7d", "30d"];
 const STATS_RANGES: StatsRange[] = [7, 30, 90];
+const DEFAULT_STATS_DAYS = 30;
 let appsPeriod: Period = "today"; // which Connections tab the popover shows
+let statsDays: StatsRange = DEFAULT_STATS_DAYS; // and which Stats tab
+let popoverPage = "home"; // only the home page needs the live app list
 
 // page parameters are untrusted and may be missing altogether
 const param = (params: unknown, key: string): unknown =>
@@ -147,6 +154,10 @@ const param = (params: unknown, key: string): unknown =>
 const periodParam = (params: unknown): Period => {
   const period = param(params, "period");
   return PERIODS.includes(period as Period) ? (period as Period) : "today";
+};
+const daysParam = (params: unknown): StatsRange => {
+  const days = param(params, "days");
+  return STATS_RANGES.includes(days as StatsRange) ? (days as StatsRange) : DEFAULT_STATS_DAYS;
 };
 
 export const api: Record<string, TinyApiHandler> = {
@@ -162,15 +173,14 @@ export const api: Record<string, TinyApiHandler> = {
     if (url.protocol === "https:" && !url.username && !url.password)
       return app.shell.open(url.href);
   },
-  // the page reports a blur (click outside); the panel hides itself like teneo's
-  hidePopover: (_params, app) => {
-    if (popoverOpen || opening) hidePopover(app);
-  },
   setPage: (params: unknown) => {
     popoverPage = param(params, "page") === "home" ? "home" : "other";
   },
   setAppsPeriod: (params: unknown) => {
     appsPeriod = periodParam(params);
+  },
+  setStatsDays: (params: unknown) => {
+    statsDays = daysParam(params);
   },
   // the popover's Quit button
   quit: (_params, app) => quitTor(app),
@@ -180,12 +190,15 @@ export const api: Record<string, TinyApiHandler> = {
     appTracker?.invalidate(); // the hidden apps may have changed, and the sums leave them out
     void repaintTray?.(); // unit, colors and the menubar options all change the icon
     // hiding or showing an app changes the list and the totals at once
-    if (popoverOpen && appTracker) {
+    if (popover?.isOpen() && appTracker) {
       app.window(POPOVER.id).push("apps", topApps());
       app.window(POPOVER.id).push("stats", snapshot());
     }
     return next;
   },
+  getOpenAtLogin: (_params, app) => getOpenAtLogin(app),
+  setOpenAtLogin: (params: unknown, app) =>
+    setOpenAtLogin(param(params, "enabled") === true, app, logProblem),
   getUpdateStatus: () => getUpdateStatus(),
   checkForUpdates: (_params, app) => checkForUpdates(app, true, pushUpdateStatus(app)),
   installUpdate: async (_params, app) => {
@@ -194,7 +207,7 @@ export const api: Record<string, TinyApiHandler> = {
     );
     // the new version is already starting and tinyjs quits this one in 250 ms:
     // save what the download itself used and clean up, as Quit would
-    if (installed) await shutdown(app);
+    if (installed) await shutdown();
   },
   getVersion: async (_params, app) => (await app.info()).version,
   // the hidden apps with their icons, for the settings page
@@ -221,25 +234,30 @@ export const api: Record<string, TinyApiHandler> = {
       iconsSent.set(entry[0], entry[1]);
     }
   },
-  // the page has applied what it was sent and rendered it (see togglePopover)
-  popoverReady: (params?: { generation?: number }) => {
-    if (params?.generation === openGen) resolveReady?.();
-  },
+  // the hidden page has drawn the snapshot it was sent (see popover.ts)
+  popoverReady: (params: unknown) => popover?.drawn(param(params, "token")),
+  popoverFirstFrame: (params: unknown) => popover?.firstFrame(param(params, "id")),
   getApps: (params: unknown) => topApps(periodParam(params)),
-  getStats: (params: unknown) => {
-    const days = param(params, "days");
-    return statsPayload(STATS_RANGES.includes(days as StatsRange) ? (days as StatsRange) : 30);
-  },
+  getStats: (params: unknown) => statsPayload(daysParam(params)),
   // the page drew the menubar icon it was asked for (see setTray in init)
   setTrayIcon: (params?: { png?: unknown; token?: number }) => {
     if (typeof params?.token !== "number") return;
     return trayIcons?.set(params.png, params.token);
   },
-  // the page (re)loaded: it has drawn nothing yet, so ask it for the current icon
-  trayIconReady: () => trayIcons?.reset(),
+  // the page (re)loaded: it is on its default tabs and has drawn nothing yet
+  trayIconReady: () => {
+    appsPeriod = "today";
+    statsDays = DEFAULT_STATS_DAYS;
+    popoverPage = "home";
+    trayIcons?.reset();
+    popover?.pageLoaded();
+  },
 };
 
-const POPOVER = { id: "popover", width: 380, height: 800 };
+// trouble the user may report; in a file once init knows where the logs go
+let logProblem = (message: string): void => console.error(`tor: ${message}`);
+
+let popover: Popover | undefined;
 let appTracker: AppTracker | undefined;
 // tell the popover when a background check changes the update status
 const pushUpdateStatus = (app: TinyApp) => (status: UpdateStatus) =>
@@ -267,28 +285,6 @@ async function importLegacyUsage(app: TinyApp, usageDb: UsageDb): Promise<void> 
   usageDb.save(rows, "0000-00-00");
   await app.store.delete("appUsage");
 }
-// Problems that make the counts incomplete go to a short log in the app's logs folder:
-// a menubar app has no console anyone reads. Capped, so it cannot grow without end.
-const LOG_LINES = 200;
-let logChain: Promise<void> = Promise.resolve();
-function appendLog(path: string, message: string): void {
-  const line = message.replace(/[\r\n]+/g, " ").slice(0, 500);
-  console.error(`tor: ${line}`);
-  // one write at a time: overlapping read-modify-writes drop lines
-  logChain = logChain.then(async () => {
-    try {
-      const old = await tjs.readFile(path).then(
-        (bytes) => new TextDecoder().decode(bytes),
-        () => "", // no log yet
-      );
-      const lines = `${old}${new Date().toISOString()} ${line}\n`.split("\n").filter(Boolean);
-      await tjs.writeFile(path, `${lines.slice(-LOG_LINES).join("\n")}\n`);
-    } catch {
-      // the log is a courtesy: never let it break the app
-    }
-  });
-}
-
 // Only the page can confirm it got an icon; a push before its listener runs
 // must not suppress the next copy.
 const iconsSent = new Map<string, number>();
@@ -361,12 +357,25 @@ function snapshot(): Snapshot {
   };
 }
 
-let popoverOpen = false;
-let opening = false; // a click while the page is being prepared cancels it
-let popoverPage = "home"; // only the home page needs the live app list
-let openGen = 0; // a ready event from the previous open must not resolve this one
-let shownAt = 0;
-let resolveReady: (() => void) | undefined;
+// While the popover is closed its page is kept drawn, so that it opens at once. The stats
+// add up 90 days, so they go along less often than the rest.
+const DRAW_INTERVAL_MS = 5000;
+const STATS_INTERVAL_MS = 30_000;
+let statsSent: { at: number; days: StatsRange } = { at: 0, days: DEFAULT_STATS_DAYS };
+function popoverContent(): PopoverContent {
+  const content: PopoverContent = { traffic: snapshot(), apps: topApps() };
+  const now = Date.now(); // the wall clock: it has to count the time asleep
+  if (now - statsSent.at < STATS_INTERVAL_MS && statsSent.days === statsDays) return content;
+  statsSent = { at: now, days: statsDays };
+  return { ...content, stats: { days: statsDays, stats: statsPayload(statsDays) } };
+}
+
+// timings only: nothing about apps or traffic
+function openingLine({ shownMs, firstFrameMs, page, sinceLastMs }: Opening): string {
+  const firstFrame = firstFrameMs === null ? "no answer" : `${firstFrameMs}ms`;
+  const sinceLast = sinceLastMs === null ? "first" : `${Math.round(sinceLastMs / 1000)}s`;
+  return `shown=${shownMs}ms first-frame=${firstFrame} page=${page} since-last=${sinceLast}`;
+}
 
 const PNG_MAGIC = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
 const MAX_PNG_B64 = 400_000;
@@ -389,86 +398,12 @@ function decodePng(png: unknown): Uint8Array | null {
     return null;
   return out;
 }
-// how long to wait for the page before showing the window anyway
-const READY_TIMEOUT_MS = 1500;
-let popoverFocused = false; // blur only counts after the window actually gained focus
-let closedAt = 0; // a click on the tray icon blurs (hides) the popover first
-
-function hidePopover(app: TinyApp): void {
-  openGen++; // the in-flight open sees this and does not show
-  resolveReady?.();
-  resolveReady = undefined;
-  popoverOpen = false;
-  opening = false;
-  popoverFocused = false;
-  closedAt = Date.now();
-  // go back to the home page while hidden, so reopening never shows the old page
-  app.window(POPOVER.id).push("reset");
-  app.window(POPOVER.id).hide({ app: false });
-}
-
-async function togglePopover(app: TinyApp): Promise<void> {
-  if (quitting || !appTracker) return;
-  if (popoverOpen || opening) return hidePopover(app);
-  if (Date.now() - closedAt < 250) return; // that click is what just closed it
-  opening = true;
-  const gen = ++openGen;
-  try {
-    await openPopover(app, gen);
-  } finally {
-    if (gen === openGen) opening = false;
-  }
-}
-
-async function openPopover(app: TinyApp, gen: number): Promise<void> {
-  const win = app.window(POPOVER.id);
-  // Open on the display that was clicked. tray.position() reports one display's
-  // icon only (the built-in one), so on another display fall back to the cursor.
-  const [rect, mouse, screens] = await Promise.all([
-    app.tray.position(),
-    app.mousePosition(),
-    app.screens(),
-  ]);
-  if (gen !== openGen || quitting || !screens.length) return;
-  const screen = screens.find((s) => s.id === mouse.screen.id) ?? screens[0];
-  const rectOnScreen =
-    rect &&
-    rect.x >= screen.x &&
-    rect.x < screen.x + screen.width &&
-    rect.y >= screen.y &&
-    rect.y < screen.y + screen.height;
-  const centerX = rectOnScreen ? rect.x + rect.width / 2 : mouse.x;
-  const minX = screen.x + 8;
-  const maxX = screen.x + screen.width - POPOVER.width - 8;
-  const x = Math.max(minX, Math.min(Math.round(centerX - POPOVER.width / 2), maxX));
-  const y = rectOnScreen ? Math.round(rect.y + rect.height + 4) : screen.visible.y + 4;
-  win.setPosition(x, y);
-  // A hidden webview is throttled and can lag, so show it only once the page says it has
-  // applied the data and rendered it. "reset" goes last: the page answers when it is done.
-  const ready = new Promise<void>((resolve) => {
-    resolveReady = resolve;
-  });
-  win.push("stats", snapshot());
-  win.push("apps", topApps());
-  win.push("reset", { generation: gen });
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  await Promise.race([
-    ready,
-    new Promise<void>((resolve) => {
-      timer = setTimeout(resolve, READY_TIMEOUT_MS);
-    }),
-  ]);
-  clearTimeout(timer);
-  if (gen !== openGen) return; // hidden again while the page was getting ready
-  resolveReady = undefined;
-  popoverFocused = false;
-  popoverOpen = true;
-  shownAt = Date.now();
-  win.show();
-}
-
 export async function init(app: TinyApp): Promise<void> {
-  const tempDir = (await app.paths()).temp;
+  const { temp: tempDir, logs, data } = await app.paths();
+  logProblem = (message) => {
+    console.error(`tor: ${message}`);
+    void appendLog(`${logs}/tor.log`, message);
+  };
   const dir = await tjs.makeTempDir(`${tempDir}/tor-icon-XXXXXX`);
   iconTempDir = dir;
   await loadSettings(app);
@@ -532,37 +467,41 @@ export async function init(app: TinyApp): Promise<void> {
   };
   repaintTray = setTray;
 
-  app.win.open(POPOVER.id, {
-    page: "index.html",
-    title: "Tor",
-    size: `${POPOVER.width}x${POPOVER.height}`,
-    // same material as teneo's panel: "sheet" stays legible over light backgrounds
-    chrome: {
-      frame: false,
-      windowControls: false,
-      vibrancy: "sheet",
-      transparent: true,
-      panel: true, // non-activating: opening it doesn't steal focus from the frontmost app
+  popover = createPopover(app, {
+    window: {
+      page: "index.html",
+      title: "Tor",
+      size: `${POPOVER.width}x${POPOVER.height}`,
+      // same material as teneo's panel: "sheet" stays legible over light backgrounds
+      chrome: {
+        frame: false,
+        windowControls: false,
+        vibrancy: "sheet",
+        transparent: true,
+        panel: true, // non-activating: opening it doesn't steal focus from the frontmost app
+      },
     },
-    show: false,
+    content: popoverContent,
+    onOpening: (opening) => void appendLog(`${logs}/popover-openings.log`, openingLine(opening)),
+    onProblem: logProblem,
   });
-  // open on the current Space, over full-screen apps too, instead of switching Spaces
-  app.window(POPOVER.id).setAllSpaces(true);
-  // stay above other apps' windows until hidden: a normal-level panel can drop behind the app that just took focus
-  app.window(POPOVER.id).setLevel("floating");
+  popover.create();
+  // offline too: the page has to be drawn whatever the network does
+  setInterval(() => {
+    if (!asleep && !quitting) popover?.refresh();
+  }, DRAW_INTERVAL_MS);
 
-  const db = openUsageDb(`${(await app.paths()).data}/usage.db`);
+  const db = openUsageDb(`${data}/usage.db`);
   usageDb = db;
   await importLegacyUsage(app, db);
   const keepFrom = new Date(Date.now() - 89 * 86_400_000);
   const initiallyOnline = await isOnline().catch(() => true);
   online = initiallyOnline && !asleep;
-  const logFile = `${(await app.paths()).logs}/tor.log`;
   appTracker = await createAppTracker(tempDir, db.load(localDay(keepFrom)), {
     paused: !online,
     isIgnored: (name, bundle) => isIgnoredApp(getSettings().ignoredApps, name, bundle),
-    iconDir: `${(await app.paths()).data}/icons`,
-    onProblem: (message) => appendLog(logFile, message),
+    iconDir: `${data}/icons`,
+    onProblem: logProblem,
   });
   if (asleep) appTracker.pause();
   // persist per-day app totals (7d / 30d history) every 30 s when they changed
@@ -570,7 +509,7 @@ export async function init(app: TinyApp): Promise<void> {
     try {
       appTracker?.flushDirty((rows, cutoff, removed) => db.save(rows, cutoff, removed));
     } catch (err) {
-      appendLog(logFile, `could not save usage history: ${String(err)}`);
+      logProblem(`could not save usage history: ${String(err)}`);
     }
   };
   setInterval(() => {
@@ -580,7 +519,7 @@ export async function init(app: TinyApp): Promise<void> {
   // Connections refresh every 500 ms while the home page is showing
   let lastFrame = "";
   setInterval(() => {
-    if (!popoverOpen || popoverPage !== "home") {
+    if (!popover?.isOpen() || popoverPage !== "home") {
       lastFrame = "";
       return;
     }
@@ -623,8 +562,8 @@ export async function init(app: TinyApp): Promise<void> {
       if (!online && !asleep && down + up > OFFLINE_REFRESH_BYTES) void network?.refresh();
       await setTray();
       // a hidden webview is throttled, so a push per second would pile up behind it and
-      // delay the next open: send only while the popover is showing (opening sends a fresh one)
-      if (popoverOpen) app.window(POPOVER.id).push("stats", snapshot());
+      // delay the next open: while closed, popover.ts sends one at a time instead
+      if (popover?.isOpen()) app.window(POPOVER.id).push("stats", snapshot());
     } catch (err) {
       console.error("tor spike:", err);
     } finally {
@@ -649,15 +588,18 @@ export function onSystem(kind: string): void {
     asleep = false;
     scheduleTick(0);
     void network?.refresh();
+    // what the page drew before may be hours old
+    popover?.invalidate();
+    popover?.refresh();
   }
 }
 
 // stop everything and save the usage, before Quit or an update's relaunch
-async function shutdown(app: TinyApp): Promise<void> {
+async function shutdown(): Promise<void> {
   if (quitting) return;
   quitting = true;
   clearTimeout(tickTimer);
-  hidePopover(app);
+  popover?.close();
   network?.stop();
   try {
     flushUsageOnQuit?.();
@@ -669,23 +611,27 @@ async function shutdown(app: TinyApp): Promise<void> {
 
 async function quitTor(app: TinyApp): Promise<void> {
   try {
-    await shutdown(app);
+    await shutdown();
   } finally {
     app.quit();
   }
 }
 
-export async function onTray(id: string | null, app: TinyApp): Promise<void> {
+export async function onTray(id: string | null, app: TinyApp, click?: TrayClick): Promise<void> {
   if (id === "quit") {
     await quitTor(app);
-  } else if (id === null) void togglePopover(app);
+  } else if (id === null && !quitting) await popover?.toggle(click);
 }
 
 // click outside the popover closes it
-export function onWindowState(info: TinyWindowStateEvent, app: TinyApp): void {
-  if (info.win !== POPOVER.id) return;
-  if (info.focused) popoverFocused = true;
-  // a panel that never receives focus still blurs when the user clicks away,
-  // once the click that opened it has had a moment
-  else if (popoverOpen && (popoverFocused || Date.now() - shownAt > 400)) hidePopover(app);
+export function onWindowState(info: TinyWindowStateEvent): void {
+  if (info.win === POPOVER.id) popover?.keyboardChanged(info.focused);
+}
+
+export function onNavigate(info: TinyNavEvent): void {
+  if (info.window === POPOVER.id && info.kind === "crash" && !quitting) void popover?.crashed();
+}
+
+export function onWindowClosed(id: string): void {
+  if (id === POPOVER.id && !quitting) popover?.windowClosed();
 }

@@ -14,7 +14,7 @@ export interface SeriesPoint extends Traffic {
   id: number;
 }
 
-/** pushed to the page every second as the "stats" event */
+/** pushed to the page every second as the "stats" event while the popover is open */
 export interface Snapshot {
   rate: Traffic;
   /** everything transferred so far today (bytes) */
@@ -75,6 +75,10 @@ export interface UsageRow extends Traffic {
   bundle: string;
 }
 
+/** whether macOS opens Tor at login. "requires-approval": it was turned off in System
+ *  Settings, and only there can it be allowed again. "unsupported": a development build */
+export type LoginStatus = "enabled" | "disabled" | "requires-approval" | "unsupported";
+
 /** where the app stands on updates; `lastChecked` is a ms timestamp */
 export interface UpdateStatus {
   state: "idle" | "up-to-date" | "available" | "unsupported" | "error";
@@ -88,4 +92,20 @@ export interface UpdateStatus {
 export interface UpdateProgress {
   received: number;
   total: number | null;
+}
+
+/** everything the popover's home page shows */
+export interface PopoverContent {
+  traffic: Snapshot;
+  apps: AppsPayload;
+  /** left out while the page's own copy is recent enough */
+  stats?: { days: StatsRange; stats: Stats };
+}
+/** "popover-draw": draw this while hidden, then confirm the token with popoverReady */
+export interface PopoverDraw extends PopoverContent {
+  token: number;
+}
+/** "popover-shown": the popover is on screen; popoverFirstFrame answers with the id */
+export interface PopoverShown extends PopoverContent {
+  id: number;
 }

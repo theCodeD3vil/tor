@@ -29,12 +29,14 @@ import {
 import { Switch } from "@/components/ui/switch";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Button } from "@/components/ui/button";
+import { useOpenAtLogin } from "@/composables/useOpenAtLogin";
 import { useUpdates } from "@/composables/useUpdates";
 import { useSettingsStore } from "@/stores/settings";
 
 const emit = defineEmits<{ openUpdate: [] }>();
 const store = useSettingsStore();
 const updates = useUpdates();
+const { status: loginStatus, enabled: openAtLogin } = useOpenAtLogin();
 const queryClient = useQueryClient();
 
 // the hidden apps with their icons; refetched when the list changes
@@ -150,6 +152,16 @@ const valueOptions: { value: MenubarValue; label: string }[] = [
   <div class="grid content-start gap-y-8 pt-3 pb-1">
     <SettingsSection>
       <template #section-title>General</template>
+
+      <!-- "unsupported": a development build, which macOS can't open by itself -->
+      <SettingsField :disabled="loginStatus === 'unsupported'">
+        <template #label>Open at login</template>
+        <template v-if="loginStatus === 'requires-approval'" #description>
+          Allow Tor in System Settings
+        </template>
+        <!-- once macOS has answered, so that it doesn't slide from off to on -->
+        <Switch v-if="loginStatus" v-model="openAtLogin" aria-label="Open at login" />
+      </SettingsField>
 
       <SettingsField>
         <template #label>Unit</template>
