@@ -1,22 +1,30 @@
-import { useQuery } from "@tanstack/vue-query";
+import { useQuery, useQueryClient } from "@tanstack/vue-query";
 import { computed, type Ref } from "vue";
 import { appId, type Stats, type StatsRange } from "../../shared/types";
 import { useTrafficStore } from "@/stores/traffic";
 
 // Stats for the last 7 / 30 / 90 days (daily totals, top app, busiest day…) from the backend's SQLite
-// history. Cached by TanStack Query and refreshed every 10 s while the page is visible.
+// history. Cached by TanStack Query and refreshed every 10 s while the page is visible;
+// while it is hidden, the backend sends them along with its snapshots (usePopover.ts).
 export function useStats(days: Ref<StatsRange>) {
   const traffic = useTrafficStore();
+  const queryClient = useQueryClient();
+  const received = (stats: Stats): Stats => {
+    if (!stats.topApp) return stats;
+    traffic.absorbIcons([stats.topApp]);
+    return { ...stats, topApp: { ...stats.topApp, icon: undefined } };
+  };
   const query = useQuery({
     queryKey: computed(() => ["stats", days.value]),
-    queryFn: async ({ queryKey }) => {
-      const stats = (await window.tiny.api.call("getStats", { days: queryKey[1] })) as Stats;
-      if (stats.topApp) traffic.absorbIcons([stats.topApp]);
-      return stats.topApp ? { ...stats, topApp: { ...stats.topApp, icon: undefined } } : stats;
-    },
+    queryFn: async ({ queryKey }) =>
+      received((await window.tiny.api.call("getStats", { days: queryKey[1] })) as Stats),
     staleTime: 5_000,
     refetchInterval: 10_000,
   });
+
+  function apply(range: StatsRange, stats: Stats): void {
+    queryClient.setQueryData(["stats", range], received(stats));
+  }
 
   const stats = computed(() => {
     const data = query.data.value;
@@ -37,5 +45,5 @@ export function useStats(days: Ref<StatsRange>) {
       }),
     };
   });
-  return { stats, isLoading: query.isPending };
+  return { stats, apply, isLoading: query.isPending };
 }

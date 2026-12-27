@@ -25,17 +25,19 @@ export function useTopApps() {
     staleTime: 10_000,
   });
 
+  function apply({ period, apps }: AppsPayload): void {
+    traffic.absorbIcons(apps);
+    queryClient.setQueryData(key(period), apps.map(withoutIcon));
+  }
+
   let off: (() => void) | undefined;
   onMounted(() => {
-    off = window.tiny?.api.on("apps", ({ period, apps }: AppsPayload) => {
-      traffic.absorbIcons(apps);
-      queryClient.setQueryData(key(period), apps.map(withoutIcon));
-    });
+    off = window.tiny?.api.on("apps", apply);
   });
   onUnmounted(() => off?.());
 
   const apps = computed(() =>
     (query.data.value ?? []).map((app) => ({ ...app, icon: traffic.icons[appId(app)] })),
   );
-  return { apps, isLoading: query.isPending };
+  return { apps, apply, isLoading: query.isPending };
 }

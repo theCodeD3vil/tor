@@ -5,7 +5,7 @@ Tor follows Teneo’s macOS release process. GitHub can build and attest release
 ## Releasing a version
 
 1. Bump `version` in `tinyjs.json` in a PR. Its title and body become the release notes. The notes must be plain Markdown, with HTTPS links only. CI strips HTML comments and rejects raw HTML and images so older Tor installs can safely display the notes.
-2. Merge into `main` and approve the GitHub `release` environment. CI uses checksum-pinned TinyJS v0.75.1 and Tor’s macOS certificate to build Apple Silicon and Intel packages with the hardened runtime. It attests both ZIPs, both DMGs, and the unsigned manifest, then creates a **draft**.
+2. Merge into `main` and approve the GitHub `release` environment. CI uses checksum-pinned TinyJS v0.75.1, with its launcher patched and compiled from pinned source (see below), and Tor’s macOS certificate to build Apple Silicon and Intel packages with the hardened runtime. It attests both ZIPs, both DMGs, and the unsigned manifest, then creates a **draft**.
 3. From a trusted checkout on the maintainer’s Mac, with `gh` signed in and the 1Password desktop CLI integration enabled:
 
    ```sh
@@ -16,6 +16,22 @@ Tor follows Teneo’s macOS release process. GitHub can build and attest release
    The script verifies the draft’s provenance against the release workflow on `main` at its exact source commit. It checks the asset digests, the app signatures, and the manifest, then displays the full release notes. Type the version and approve 1Password with Touch ID. TinyJS signs the manifest locally; the script publishes the draft and checks the stable update channel. A dry run never reads the private key or changes GitHub.
 
 Only the stable macOS channel is used. Tor has no Teneo Android or beta assets. A self-signed macOS certificate is not Apple notarization; first-time installation still uses the instructions in the README.
+
+## The patched TinyJS
+
+Tor is not built with the installed TinyJS as it is. `.github/scripts/tinyjs-tool.mjs` copies the installed v0.75.1 to a temporary folder, downloads the source of that same release (pinned by commit and SHA-256), applies `.github/scripts/tinyjs-patch.mjs` and compiles the launcher again, for arm64 and x86_64. The installed `~/.tinyjs` is only read. This needs Xcode or its Command Line Tools, and a network connection.
+
+The patch does three things that TinyJS 0.75.1 can't:
+
+- A click on the menubar icon says where that icon is, on whichever display it was clicked.
+- It also says whether its own press already closed the popover, so that the click doesn't open it again.
+- The popover’s page is not suspended while hidden. WebKit otherwise does so after 240 seconds, and the popover opens as an empty panel.
+
+TinyJS’s optional Apple Intelligence bridge is left out, as Tor doesn’t use it.
+
+`bun run desktop` runs Tor with the same patched launcher during development. It runs as **Tor Debug**, with its own id (`com.michael.tor.debug`) and data, beside an installed Tor. `tinyjs.json` carries that name and id only while the command runs. Plain `tinyjs dev` and `tinyjs build` use the unpatched launcher and the real id, so don’t use them.
+
+If the source no longer matches the patch or the hash, the build fails. To move to another TinyJS version, change these together: `VERSION`, `REVISION` and `SOURCE_SHA256` in `tinyjs-tool.mjs`, and `TINYJS_VERSION` and `TINYJS_SHA256` in `release.yml`. Then check each patch against the new source, and drop those it no longer needs.
 
 ## One-time setup
 

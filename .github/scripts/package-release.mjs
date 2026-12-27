@@ -13,6 +13,7 @@ import {
   repositoryOf,
 } from "./release-manifest.mjs";
 import { assertNotes } from "./release-notes.mjs";
+import { prepareTinyjs } from "./tinyjs-tool.mjs";
 
 const [notesFile, out] = process.argv.slice(2);
 if (!notesFile || !out) throw new Error("Usage: package-release.mjs NOTES_FILE OUTPUT_DIR");
@@ -25,13 +26,15 @@ if (!/^[a-f0-9]{40}$/i.test(process.env.TINYJS_SIGN_IDENTITY ?? ""))
 const notes = readFileSync(notesFile, "utf8").trim();
 assertNotes(notes);
 mkdirSync(out, { recursive: true });
+const tinyjs = prepareTinyjs(ARCHES);
+process.on("exit", tinyjs.dispose);
 
 for (const arch of ARCHES) {
   const args = ["build", "--arch", arch, "--dmg"];
   try {
-    run("tinyjs", args, { stdio: "inherit" });
+    run(tinyjs.command, args, { stdio: "inherit" });
   } catch {
-    run("tinyjs", args, { stdio: "inherit" }); // retry a transient timestamp error
+    run(tinyjs.command, args, { stdio: "inherit" }); // retry a transient timestamp error
   }
   const app = join("dist", `${config.title}.app`);
   assertApp(app, config, arch);
